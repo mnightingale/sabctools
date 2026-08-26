@@ -78,6 +78,12 @@ static PyMethodDef sabctools_methods[] = {
         "sparse(handle, length)"
     },
     {
+        "monotonic",
+        monotonic,
+        METH_NOARGS,
+        "monotonic()"
+    },
+    {
         "bytearray_malloc",
         bytearray_malloc,
         METH_O,

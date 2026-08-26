@@ -20,6 +20,11 @@ def crc32_zero_unpad(crc1: int, length: int) -> int: ...
 def sparse(file: Union[IO, int], length: int) -> None:
     """Deprecated in favour of FileWriter.preallocate, kept for existing callers."""
 
+def monotonic() -> float:
+    """Seconds on the clock the NNTPResponse timestamps use.
+
+    Shares no epoch with time.monotonic(), so it is only comparable to itself."""
+
 def bytearray_malloc(size: int) -> bytearray: ...
 def rarfile_rar3_s2k(pwd, salt) -> tuple[bytes, bytes]: ...
 
