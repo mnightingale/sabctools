@@ -22,6 +22,8 @@
 #include <errno.h>
 // memset, for zeroing the OVERLAPPED on Windows
 #include <string.h>
+// snprintf, for the message of a read past the end
+#include <stdio.h>
 #include <algorithm>
 #include <chrono>
 
@@ -47,6 +49,10 @@ static struct {
     std::atomic<uint64_t> max_nanos;
 } filewriter_stats;
 
+static int positional_size(void *self, uint64_t *out, positional_file_error *error);
+static int positional_read_at(void *self, uint64_t offset, void *buffer, size_t length, positional_file_error *error);
+static int positional_write_at(void *self, uint64_t offset, const void *buffer, size_t length, positional_file_error *error);
+
 static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwargs)) {
     FileWriter *self = (FileWriter *)type->tp_alloc(type, 0);
     if (!self) return NULL;
@@ -64,6 +70,12 @@ static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), P
     new (&self->queued) std::vector<std::pair<long long, long long>>();
     self->pool_held = false;
     self->failure_unreported = false;
+    self->table.version = POSITIONAL_FILE_VERSION;
+    self->table.struct_size = (uint32_t)sizeof(positional_file_v1);
+    self->table.self = self;
+    self->table.size = positional_size;
+    self->table.read_at = positional_read_at;
+    self->table.write_at = positional_write_at;
     return (PyObject *)self;
 }
 
@@ -117,7 +129,7 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
     // OPEN_ALWAYS matches O_CREAT without O_TRUNC: create it, or open what is there.
     HANDLE handle = CreateFileW(
         wide,
-        GENERIC_WRITE,
+        GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL,
         OPEN_ALWAYS,
@@ -141,7 +153,7 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
     const char *filename = PyBytes_AS_STRING(encoded);
     Py_BEGIN_ALLOW_THREADS
     do {
-        handle = open(filename, O_CREAT | O_WRONLY, 0666);
+        handle = open(filename, O_CREAT | O_RDWR, 0666);
     } while (handle < 0 && errno == EINTR);
     Py_END_ALLOW_THREADS
     Py_DECREF(encoded);
@@ -470,51 +482,43 @@ static PyObject *FileWriter_exit(FileWriter *self, PyObject *Py_UNUSED(args)) {
     return FileWriter_close(self, NULL);
 }
 
-/*
- * Current length of the file.
- *
- * Taken from the handle this object owns rather than from the path, so it cannot
- * disagree with the file actually being written. Callers use it to tell an existing
- * file from one they have just created, which decides whether to preallocate.
- */
-/*
- * Read the handle under the same shared lock the writes take.
- *
- * close() mutates the handle under the exclusive lock with the GIL released, so
- * holding the GIL is not enough to be safe here: an unlocked read races it. For size
- * that matters in practice and not only formally, because the descriptor could be
- * closed - and reused by an unrelated file - between the check and the call below,
- * which is the failure this class owns its descriptor to rule out.
- */
+/* Current length of the file, read from the owned handle under the shared lock */
+static long long filewriter_size_raw(FileWriter *self, bool *was_closed, unsigned long *error_code) {
+    long long size = 0;
+    *was_closed = false;
+    *error_code = 0;
+
+    std::shared_lock<std::shared_mutex> guard(self->lock);
+
+    if (self->handle == SABCTOOLS_INVALID_HANDLE) {
+        *was_closed = true;
+        return 0;
+    }
+#if defined(_WIN32) || defined(__CYGWIN__)
+    LARGE_INTEGER value;
+    if (GetFileSizeEx(self->handle, &value)) {
+        size = (long long)value.QuadPart;
+    } else {
+        *error_code = (unsigned long)GetLastError();
+    }
+#else
+    struct stat info{};
+    if (fstat(self->handle, &info) == 0) {
+        size = (long long)info.st_size;
+    } else {
+        *error_code = (unsigned long)errno;
+    }
+#endif
+    return size;
+}
+
 static PyObject *FileWriter_get_size(FileWriter *self, void *Py_UNUSED(closure)) {
     bool was_closed = false;
     unsigned long error_code = 0;
     long long size = 0;
 
     Py_BEGIN_ALLOW_THREADS
-    {
-        std::shared_lock<std::shared_mutex> guard(self->lock);
-
-        if (self->handle == SABCTOOLS_INVALID_HANDLE) {
-            was_closed = true;
-        } else {
-#if defined(_WIN32) || defined(__CYGWIN__)
-            LARGE_INTEGER value;
-            if (GetFileSizeEx(self->handle, &value)) {
-                size = (long long)value.QuadPart;
-            } else {
-                error_code = (unsigned long)GetLastError();
-            }
-#else
-            struct stat info{};
-            if (fstat(self->handle, &info) == 0) {
-                size = (long long)info.st_size;
-            } else {
-                error_code = (unsigned long)errno;
-            }
-#endif
-        }
-    }
+    size = filewriter_size_raw(self, &was_closed, &error_code);
     Py_END_ALLOW_THREADS
 
     if (was_closed) {
@@ -596,6 +600,92 @@ static PyObject *FileWriter_repr(FileWriter *self) {
                                 closed ? "True" : "False");
 }
 
+static int positional_fail(positional_file_error *error, bool was_closed, unsigned long error_code) {
+    error->kind = was_closed ? POSITIONAL_FILE_CLOSED : POSITIONAL_FILE_OS;
+    error->code = was_closed ? 0 : (int32_t)error_code;
+    error->message[0] = '\0';
+    return -1;
+}
+
+static int positional_size(void *self, uint64_t *out, positional_file_error *error) {
+    bool was_closed;
+    unsigned long error_code;
+    long long size = filewriter_size_raw((FileWriter *)self, &was_closed, &error_code);
+    if (was_closed || error_code) return positional_fail(error, was_closed, error_code);
+    *out = (uint64_t)size;
+    return 0;
+}
+
+static int positional_read_at(void *self, uint64_t offset, void *buffer, size_t length,
+                              positional_file_error *error) {
+    FileWriter *writer = (FileWriter *)self;
+    std::shared_lock<std::shared_mutex> guard(writer->lock);
+
+    if (writer->handle == SABCTOOLS_INVALID_HANDLE) return positional_fail(error, true, 0);
+
+    size_t read_total = 0;
+    while (read_total < length) {
+        size_t remaining = length - read_total;
+        if (remaining > (size_t)FILEWRITER_MAX_CHUNK) remaining = (size_t)FILEWRITER_MAX_CHUNK;
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+        OVERLAPPED overlapped;
+        memset(&overlapped, 0, sizeof(overlapped));
+        ULARGE_INTEGER position;
+        position.QuadPart = (ULONGLONG)(offset + read_total);
+        overlapped.Offset = position.LowPart;
+        overlapped.OffsetHigh = position.HighPart;
+
+        DWORD read = 0;
+        if (!ReadFile(writer->handle, (char *)buffer + read_total, (DWORD)remaining, &read, &overlapped)) {
+            DWORD code = GetLastError();
+            if (code != ERROR_HANDLE_EOF) return positional_fail(error, false, (unsigned long)code);
+            read = 0;
+        }
+#else
+        ssize_t read = pread(writer->handle, (char *)buffer + read_total, remaining, (off_t)(offset + read_total));
+        if (read < 0) {
+            if (errno == EINTR) continue;
+            return positional_fail(error, false, (unsigned long)errno);
+        }
+#endif
+        if (read == 0) {
+            error->kind = POSITIONAL_FILE_OTHER;
+            error->code = 0;
+            snprintf(error->message, sizeof(error->message), "read past the end of the file");
+            return -1;
+        }
+        read_total += (size_t)read;
+    }
+    return 0;
+}
+
+static int positional_write_at(void *self, uint64_t offset, const void *buffer, size_t length,
+                               positional_file_error *error) {
+    bool was_closed;
+    unsigned long error_code;
+    filewriter_write_raw((FileWriter *)self, (const char *)buffer, (Py_ssize_t)length, (long long)offset, &was_closed,
+                         &error_code);
+    if (was_closed || error_code) return positional_fail(error, was_closed, error_code);
+    return 0;
+}
+
+static void positional_capsule_destructor(PyObject *capsule) {
+    Py_XDECREF((PyObject *)PyCapsule_GetContext(capsule));
+}
+
+static PyObject *FileWriter_positional_file(FileWriter *self, PyObject *Py_UNUSED(ignored)) {
+    PyObject *capsule = PyCapsule_New(&self->table, POSITIONAL_FILE_CAPSULE, positional_capsule_destructor);
+    if (!capsule) return NULL;
+    Py_INCREF(self);
+    if (PyCapsule_SetContext(capsule, self) < 0) {
+        Py_DECREF(self);
+        Py_DECREF(capsule);
+        return NULL;
+    }
+    return capsule;
+}
+
 static PyMethodDef FileWriter_methods[] = {
     {"write", (PyCFunction)FileWriter_write, METH_VARARGS,
      PyDoc_STR("write(data, offset) -> int\n\nWrite all of data at an absolute offset, returning the bytes written.")},
@@ -607,6 +697,8 @@ static PyMethodDef FileWriter_methods[] = {
      PyDoc_STR("flush()\n\nWait for queued write-behind writes, raising the first that failed.")},
     {"failed_ranges", (PyCFunction)FileWriter_failed_ranges, METH_NOARGS,
      PyDoc_STR("failed_ranges() -> list[tuple[int, int]]\n\nWait for queued write-behind writes, then list the offset and length of\nthose that failed, sorted and merged.")},
+    {"__positional_file__", (PyCFunction)FileWriter_positional_file, METH_NOARGS,
+     PyDoc_STR("__positional_file__() -> PyCapsule\n\nThe positional_file.v1 table over this file.")},
     {"__enter__", (PyCFunction)FileWriter_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)FileWriter_exit, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}

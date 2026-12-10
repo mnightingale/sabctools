@@ -33,6 +33,8 @@
 #include <utility>
 #include <vector>
 
+#include "positional_file.h"
+
 #if defined(_WIN32) || defined(__CYGWIN__)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -92,6 +94,8 @@ typedef struct {
     bool failure_unreported;
     // Guarded by the write-behind pool lock: the [begin, end) of every queued or running write-behind write
     std::vector<std::pair<long long, long long>> queued;
+    // Handed out by __positional_file__, with self pointing back at this writer
+    positional_file_v1 table;
 } FileWriter;
 
 bool filewriter_init(PyObject *);
