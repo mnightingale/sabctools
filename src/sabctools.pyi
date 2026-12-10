@@ -1,7 +1,7 @@
 from enum import IntEnum
 from os import PathLike
 from types import TracebackType
-from typing import Optional, IO, Iterator, Protocol, Sequence, TypedDict, Callable, Mapping, type_check_only
+from typing import Optional, IO, overload, Iterator, Protocol, Sequence, TypedDict, Callable, Mapping, type_check_only
 import socket
 from ssl import SSLSocket
 from _typeshed import ReadableBuffer, WriteableBuffer
@@ -561,14 +561,24 @@ class FileWriter:
     Python itself has no equivalent for: os.pwrite is Unix only.
     """
 
+    @overload
     def __init__(self, path: str | bytes | PathLike) -> None:
         """Open path for writing, creating it if it does not exist."""
+    @overload
+    def __init__(self, *, target: PositionalFile) -> None:
+        """Write through target's positional_file.v1 table instead of a file of its own.
+
+        Write-behind, failed ranges and in_use stay on this writer. Raises TypeError if
+        target has no capsule or one of an unknown version. close() lets go of target
+        without closing it.
+        """
     closed: bool
     in_use: bool
     """A Decoder request or response is still streaming into this file"""
     path: Optional[str]
+    """Path the file was opened with, or the target's path attribute (None if it has none)"""
     size: int
-    """Current length of the file, read from the owned handle"""
+    """Current length of the file, read from the owned handle or the target"""
 
     def write(self, data: ReadableBuffer, offset: int) -> int:
         """Write all of data at an absolute offset, returning the bytes written.
@@ -584,6 +594,8 @@ class FileWriter:
         Raises SparseUnsupported on Windows if the filesystem cannot, changing nothing.
         Elsewhere the length is set whether or not the filesystem keeps the holes.
         Waits for queued write-behind writes to this file first.
+
+        Raises io.UnsupportedOperation for a writer over a target.
         """
 
     def flush(self) -> None:

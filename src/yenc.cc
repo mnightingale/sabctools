@@ -684,8 +684,7 @@ static bool Decoder_ensure_staging(Decoder *owner) {
  */
 struct SinkFailure {
     bool failed = false;
-    bool was_closed = false;
-    unsigned long error_code = 0;
+    positional_file_error error;
 };
 
 /*
@@ -709,17 +708,17 @@ static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance
     owner->staging_used = 0;
 
     FileWriter *writer = reinterpret_cast<FileWriter *>(instance->sink);
-    bool was_closed = false;
-    unsigned long error_code = 0;
+    positional_file_error error;
+    filewriter_clear_error(&error);
     Py_ssize_t written = 0;
     if (owner->staging_pooled) {
-        error_code = writer->async_error.load(std::memory_order_relaxed);
-        was_closed = writer->async_closed.load(std::memory_order_relaxed);
-        if (!was_closed && !error_code) {
+        if (writer->async_closed.load(std::memory_order_relaxed)) {
+            filewriter_set_error(&error, POSITIONAL_FILE_CLOSED, 0);
+        } else if (!filewriter_async_failure(writer, &error)) {
             std::shared_lock<std::shared_mutex> guard(writer->lock);
-            was_closed = writer->handle == SABCTOOLS_INVALID_HANDLE;
+            if (!filewriter_is_open(writer)) filewriter_set_error(&error, POSITIONAL_FILE_CLOSED, 0);
         }
-        if (!was_closed && !error_code) {
+        if (error.kind == POSITIONAL_FILE_OK) {
             written = length;
             writebehind_submit(writer, owner->staging, written, static_cast<long long>(instance->sink_offset));
             owner->staging = nullptr;
@@ -730,15 +729,14 @@ static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance
         writebehind_wait_overlapping(writer, static_cast<long long>(instance->sink_offset),
                                      static_cast<long long>(instance->sink_offset) + length);
         written = filewriter_write_raw(writer, owner->staging, length,
-                                       static_cast<long long>(instance->sink_offset), &was_closed, &error_code);
+                                       static_cast<long long>(instance->sink_offset), &error);
     }
 
-    if (was_closed || error_code) {
+    if (error.kind != POSITIONAL_FILE_OK) {
         instance->sink_failed = true;
         if (!failure.failed) {
             failure.failed = true;
-            failure.was_closed = was_closed;
-            failure.error_code = error_code;
+            failure.error = error;
         }
         return;
     }
@@ -748,7 +746,7 @@ static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance
 /* Build the held sink_error for a write that failed without the GIL. Requires the GIL. */
 static void NNTPResponse_raise_sink_failure(NNTPResponse *instance, const SinkFailure &failure) {
     if (!failure.failed || instance->sink_error) return;
-    filewriter_raise(reinterpret_cast<FileWriter *>(instance->sink), failure.was_closed, failure.error_code);
+    filewriter_raise(reinterpret_cast<FileWriter *>(instance->sink), &failure.error);
 #if PY_VERSION_HEX >= SABCTOOLS_PY_HEX(3, 12)
     instance->sink_error = PyErr_GetRaisedException();
 #else

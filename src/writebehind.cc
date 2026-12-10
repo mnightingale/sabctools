@@ -121,20 +121,10 @@ void writer_thread() {
             jobs.pop_front();
         }
 
-        bool was_closed = false;
-        unsigned long error_code = 0;
-        filewriter_write_raw(job.writer, job.buffer, job.length, job.offset, &was_closed, &error_code);
-        if (was_closed) {
-            job.writer->async_closed.store(true, std::memory_order_relaxed);
-        } else if (error_code) {
-            unsigned long none = 0;
-            job.writer->async_error.compare_exchange_strong(none, error_code, std::memory_order_relaxed);
-        }
-        bool failed = was_closed || error_code;
-        if (failed) {
-            std::lock_guard<std::mutex> guard(job.writer->failed_lock);
-            job.writer->failed.emplace_back(job.offset, job.length);
-        }
+        positional_file_error error;
+        filewriter_write_raw(job.writer, job.buffer, job.length, job.offset, &error);
+        bool failed = error.kind != POSITIONAL_FILE_OK;
+        if (failed) filewriter_record_async_failure(job.writer, &error, job.offset, job.length);
 
         char *discard;
         {

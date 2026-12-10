@@ -75,18 +75,25 @@ typedef struct {
 
     FileHandle handle;
     PyObject *path;
-    // Guards handle against close(), not the writes against each other
+    // The positional file this writer writes through instead of a handle, and its table
+    PyObject *target;
+    positional_file_v1 target_table;
+    // Guards handle and target against close(), not the writes against each other
     std::shared_mutex lock;
+    // Guards the target and path pointers while a reference is taken with the GIL held
+    std::mutex ref_lock;
     PyObject *weakreflist;
     // Write-behind writes queued or in progress for this file
     std::atomic<long> pending;
     // Decoder requests and responses streaming into this file
     std::atomic<long> streams;
-    // First failure of a write-behind write, refusing later ones for the life of the writer
-    std::atomic<unsigned long> async_error;
+    // A write-behind write failed on a closed file, or otherwise with async_error the first such failure
     std::atomic<bool> async_closed;
-    // Offset and length of every write-behind write that failed
+    std::atomic<bool> async_failed;
+    // Guards async_error and failed
     std::mutex failed_lock;
+    positional_file_error async_error;
+    // Offset and length of every write-behind write that failed
     std::vector<std::pair<long long, Py_ssize_t>> failed;
     // Guarded by the write-behind pool lock: the pool holds a reference to this writer,
     // and a write-behind write failed since the last flush(), failed_ranges() or close()
@@ -104,20 +111,43 @@ extern PyObject *SparseUnsupported;
 
 extern PyTypeObject FileWriterType;
 
+inline void filewriter_clear_error(positional_file_error *error) {
+    error->kind = POSITIONAL_FILE_OK;
+    error->code = 0;
+    error->message[0] = '\0';
+}
+
+inline void filewriter_set_error(positional_file_error *error, int32_t kind, int32_t code) {
+    error->kind = kind;
+    error->code = code;
+    error->message[0] = '\0';
+}
+
+/* Is there a handle or target to write to. Requires writer->lock. */
+inline bool filewriter_is_open(FileWriter *writer) {
+    return writer->handle != SABCTOOLS_INVALID_HANDLE || writer->target;
+}
+
 /*
- * Write a whole buffer at an absolute offset, without touching the Python API.
+ * Write a whole buffer at an absolute offset, to the handle or through the target,
+ * without touching the Python API.
  *
  * Safe to call with the GIL released, which is the point: the decoder writes from
- * inside its own GIL-free section. Failure is reported through the out-parameters and
- * raised by the caller once the GIL is back.
- *
- * ``error_code`` receives errno on POSIX and the Windows error code on Windows.
+ * inside its own GIL-free section. Failure is reported through error, whose kind is
+ * POSITIONAL_FILE_OK on success, and raised by the caller once the GIL is back.
  */
 Py_ssize_t filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize_t length, long long offset,
-                                bool *was_closed, unsigned long *error_code);
+                                positional_file_error *error);
 
 /* Raise the error reported by filewriter_write_raw. Requires the GIL. */
-void filewriter_raise(FileWriter *writer, bool was_closed, unsigned long error_code);
+void filewriter_raise(FileWriter *writer, const positional_file_error *error);
+
+/* Record the failure of a write-behind write of length bytes at offset */
+void filewriter_record_async_failure(FileWriter *writer, const positional_file_error *error, long long offset,
+                                     Py_ssize_t length);
+
+/* The first write-behind failure not of a closed file, if there is one. Safe without the GIL. */
+bool filewriter_async_failure(FileWriter *writer, positional_file_error *error);
 
 /* Take a reference to writer for a stream into it, or do nothing for NULL */
 void filewriter_stream_begin(PyObject *writer);

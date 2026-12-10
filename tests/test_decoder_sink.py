@@ -12,6 +12,8 @@ import sabctools
 from tests.testsupport import read_plain_yenc_file, read_uu_file
 
 
+pytestmark = pytest.mark.usefixtures("writer_kind")
+
 def build_article(
     payload: bytes,
     begin: int = 0,
@@ -623,6 +625,7 @@ class TestInFlightAccounting:
         assert decoder.pending[0] == "being received"
 
 
+@pytest.mark.parametrize("writer_kind", ["path"], indirect=True)
 @pytest.mark.parametrize("test_data", sorted(glob.glob("tests/yencfiles/*.yenc")), ids=lambda p: os.path.basename(p))
 def test_sink_and_bytearray_agree(test_data, tmp_path):
     """Every yenc file decoded both ways, must agree"""

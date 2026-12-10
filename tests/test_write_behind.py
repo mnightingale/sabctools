@@ -13,6 +13,8 @@ import pytest
 import sabctools
 from tests.test_decoder_sink import build_article, feed
 
+pytestmark = pytest.mark.usefixtures("writer_kind")
+
 # The pool is process-wide and its size is fixed once started
 THREADS = 2
 BUFFERS = 4
@@ -444,7 +446,9 @@ class TestOrdering:
 
             assert open(writer.path, "rb").read() == direct
 
-    def test_preallocate_lands_after_queued_writes(self, tmp_path):
+    def test_preallocate_lands_after_queued_writes(self, tmp_path, writer_kind):
+        if writer_kind == "target":
+            pytest.skip("a writer over a target cannot preallocate")
         for round in range(self.ROUNDS):
             writer = sabctools.FileWriter(str(tmp_path / ("sized%d.bin" % round)))
             payload = os.urandom(2 * STAGING)
