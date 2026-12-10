@@ -11,9 +11,6 @@ import sabctools
 from tests.test_decoder_sink import build_article, feed
 from tests.test_positional_file import CAPSULE_NAME, CLOSED, OS, OTHER, READ_AT, SIZE, WRITE_AT, Table
 
-ctypes.pythonapi.PyCapsule_New.restype = ctypes.py_object
-ctypes.pythonapi.PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-
 STAGING = 256 * 1024
 
 

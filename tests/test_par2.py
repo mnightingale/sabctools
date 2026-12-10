@@ -15,6 +15,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+import ctypes
 import gc
 import hashlib
 import os
@@ -24,11 +25,13 @@ import subprocess
 import sys
 import textwrap
 import threading
+import weakref
 import zlib
 
 import pytest
 
 import sabctools
+from tests.test_positional_file import CAPSULE_NAME, READ_AT, SIZE, WRITE_AT, PositionalFile, Table
 
 PAR2FILES = os.path.join(os.path.dirname(__file__), "par2files")
 DATA_FILES = ("alpha.bin", "beta.bin", "gamma.bin")
@@ -902,3 +905,189 @@ class TestPar2Cancel:
         rep = repairer(par2set)
         rep.cancel()
         assert rep.cancelled
+
+
+@pytest.fixture
+def stored(par2set, tmp_path_factory):
+    """The fixture set with its data files moved out of the base path into a store."""
+    store = str(tmp_path_factory.mktemp("store"))
+    for name in DATA_FILES:
+        shutil.move(os.path.join(par2set, name), store)
+    return par2set, store
+
+
+class Recording:
+    """A positional file over a FileWriter, recording the ranges read and written"""
+
+    def __init__(self, path):
+        self.writer = sabctools.FileWriter(path)
+        self.inner = PositionalFile(self.writer).table
+        self.reads = []
+        self.writes = []
+        self.table = Table(
+            1, ctypes.sizeof(Table), None, SIZE(self.size), READ_AT(self.read_at), WRITE_AT(self.write_at)
+        )
+
+    def size(self, _, out, error):
+        return self.inner.size(self.inner.self, out, error)
+
+    def read_at(self, _, offset, buffer, length, error):
+        self.reads.append((offset, length))
+        return self.inner.read_at(self.inner.self, offset, buffer, length, error)
+
+    def write_at(self, _, offset, buffer, length, error):
+        self.writes.append((offset, length))
+        return self.inner.write_at(self.inner.self, offset, buffer, length, error)
+
+    def __positional_file__(self):
+        return ctypes.pythonapi.PyCapsule_New(ctypes.addressof(self.table), CAPSULE_NAME, None)
+
+
+def merged(ranges):
+    """(offset, length) ranges as the fewest (start, end) spans covering them"""
+    spans = []
+    for offset, length in sorted(ranges):
+        if spans and offset <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], offset + length)
+        else:
+            spans.append([offset, offset + length])
+    return [tuple(span) for span in spans]
+
+
+class TestPar2Storage:
+    def test_a_stored_set_verifies_without_the_base_path(self, stored):
+        par2set, store = stored
+
+        rep = repairer(par2set, storage=lambda name: sabctools.FileWriter(os.path.join(store, name)))
+        rep.load()
+        assert rep.verify() == sabctools.Par2Result.SUCCESS
+        assert rep.complete_file_count == 3
+        assert sorted(os.listdir(par2set)) == ["rec.par2", "rec.vol000+576.par2"]
+
+    def test_a_stored_set_is_repaired_in_place(self, stored, digests):
+        par2set, store = stored
+        with open(os.path.join(store, "alpha.bin"), "r+b") as f:
+            f.seek(20000)
+            f.write(b"CORRUPTED" * 100)
+        size = os.path.getsize(os.path.join(store, "gamma.bin"))
+        with open(os.path.join(store, "gamma.bin"), "wb") as f:
+            f.truncate(size)
+
+        rep = repairer(par2set, storage=lambda name: sabctools.FileWriter(os.path.join(store, name)))
+        rep.load()
+        assert rep.verify() == sabctools.Par2Result.REPAIR_POSSIBLE
+        assert rep.repair() == sabctools.Par2Result.SUCCESS
+
+        for name, expected in digests.items():
+            assert md5(os.path.join(store, name)) == expected
+        assert sorted(rep.in_place_files) == ["alpha.bin", "gamma.bin"]
+        assert rep.renames == {}
+        assert rep.backup_files == []
+        assert sorted(os.listdir(par2set)) == ["rec.par2", "rec.vol000+576.par2"]
+        assert sorted(os.listdir(store)) == sorted(DATA_FILES)
+
+    def test_verify_reads_nothing_when_every_block_is_known_present(self, stored):
+        par2set, store = stored
+        files = {name: Recording(os.path.join(store, name)) for name in DATA_FILES}
+
+        rep = repairer(par2set, storage=files.get)
+        rep.load()
+        rep.set_known_blocks({name: [True] * len(rep.block_checksums(name)) for name in DATA_FILES})
+        assert rep.verify() == sabctools.Par2Result.SUCCESS
+        assert {name: file.reads for name, file in files.items()} == {name: [] for name in DATA_FILES}
+
+    def test_only_blocks_known_missing_are_written(self, stored, digests):
+        par2set, store = stored
+        gamma_size = os.path.getsize(os.path.join(store, "gamma.bin"))
+        with open(os.path.join(store, "alpha.bin"), "r+b") as f:
+            f.write(bytes(640))
+        with open(os.path.join(store, "gamma.bin"), "wb") as f:
+            f.truncate(gamma_size)
+        files = {name: Recording(os.path.join(store, name)) for name in DATA_FILES}
+
+        rep = repairer(par2set, storage=files.get)
+        rep.load()
+        known = {name: [True] * len(rep.block_checksums(name)) for name in DATA_FILES}
+        known["alpha.bin"][:10] = [False] * 10
+        known["gamma.bin"] = [False] * len(known["gamma.bin"])
+        rep.set_known_blocks(known)
+        assert rep.repair() == sabctools.Par2Result.SUCCESS
+
+        assert merged(files["alpha.bin"].writes) == [(0, 640)]
+        assert merged(files["gamma.bin"].writes) == [(0, gamma_size)]
+        assert files["beta.bin"].writes == []
+        for name, expected in digests.items():
+            assert md5(os.path.join(store, name)) == expected
+
+    def test_an_exception_from_storage_propagates_from_verify(self, stored):
+        par2set, _ = stored
+
+        def storage(name):
+            raise LookupError(name)
+
+        rep = repairer(par2set, storage=storage)
+        rep.load()
+        with pytest.raises(LookupError):
+            rep.verify()
+
+    def test_storage_is_asked_once_per_file_for_each_call(self, stored):
+        par2set, store = stored
+        asked = []
+
+        def storage(name):
+            asked.append(name)
+            return sabctools.FileWriter(os.path.join(store, name))
+
+        rep = repairer(par2set, storage=storage)
+        rep.load()
+        rep.repair()
+        assert sorted(asked) == sorted(DATA_FILES)
+
+    def test_data_skipping_is_refused(self, stored):
+        par2set, store = stored
+
+        rep = repairer(par2set, skip_data=True, storage=lambda name: sabctools.FileWriter(os.path.join(store, name)))
+        rep.load()
+        assert rep.verify() == sabctools.Par2Result.INVALID_COMMAND_LINE_ARGUMENTS
+        assert rep.last_error["code"] == sabctools.Par2ErrorCode.STORAGE_UNSUPPORTED
+
+    def test_a_stored_file_of_the_wrong_size_is_not_repaired(self, stored):
+        par2set, store = stored
+        with open(os.path.join(store, "gamma.bin"), "r+b") as f:
+            f.truncate(1000)
+
+        rep = repairer(par2set, storage=lambda name: sabctools.FileWriter(os.path.join(store, name)))
+        rep.load()
+        assert rep.repair() == sabctools.Par2Result.REPAIR_NOT_POSSIBLE
+        assert rep.last_error["code"] == sabctools.Par2ErrorCode.NOT_REPAIRABLE_IN_PLACE
+
+    def test_files_are_released_by_the_next_resolution_and_with_the_repairer(self, stored):
+        par2set, store = stored
+        given = []
+
+        def storage(name):
+            writer = sabctools.FileWriter(os.path.join(store, name))
+            given.append(weakref.ref(writer))
+            return writer
+
+        rep = repairer(par2set, storage=storage)
+        rep.load()
+        rep.verify()
+        first = list(given)
+        rep.verify()
+        gc.collect()
+        assert [ref() for ref in first] == [None] * len(DATA_FILES)
+
+        del rep
+        gc.collect()
+        assert [ref() for ref in given] == [None] * len(given)
+
+    def test_verify_file_scans_stored_files(self, stored):
+        par2set, store = stored
+
+        rep = repairer(par2set, storage=lambda name: sabctools.FileWriter(os.path.join(store, name)))
+        rep.load()
+        results = [rep.verify_file(os.path.join(par2set, name)) for name in DATA_FILES]
+        assert results[-1] == sabctools.Par2Result.SUCCESS
+        assert rep.complete_file_count == 3
+        assert sorted(os.listdir(par2set)) == ["rec.par2", "rec.vol000+576.par2"]

@@ -18,12 +18,17 @@
 
 #include "par2.h"
 #include "par2_parpar.h"
+#include "positional_file.h"
 
 #include <par2/libpar2.h>
 
 #include <algorithm>
+#include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -103,6 +108,57 @@ private:
     Par2RepairerObject* owner;
 };
 
+/* A positional file the storage callable gave for a name, and a reference to it,
+   released with the GIL. */
+struct StoredFile {
+    StoredFile(PyObject* o, const positional_file_v1& t) : object(o), table(t) {}
+    ~StoredFile() {
+        PyGILState_STATE gstate = PyGILState_Ensure();
+        Py_DECREF(object);
+        PyGILState_Release(gstate);
+    }
+
+    PyObject* object;
+    positional_file_v1 table;
+};
+
+/* One stored data file as par2 opened it, read and written through the table. */
+class SabStorageFile final : public par2::StorageFile {
+public:
+    SabStorageFile(std::shared_ptr<StoredFile> f, par2::u64 s) : file(std::move(f)), size(s) {}
+
+    par2::u64 Size() const override { return size; }
+    bool Read(par2::u64 offset, void* buffer, size_t length, std::string& reason) override;
+    bool Write(par2::u64 offset, const void* buffer, size_t length, std::string& reason) override;
+
+private:
+    std::shared_ptr<StoredFile> file;
+    par2::u64 size;
+};
+
+/* par2's storage over the positional files resolved from the storage callable. */
+class SabStorage final : public par2::Storage {
+public:
+    SabStorage() : owner(NULL) {}
+
+    void SetOwner(Par2RepairerObject* o) { owner = o; }
+
+    /* Replace the files held. Requires the GIL. */
+    void Replace(std::map<std::string, std::shared_ptr<StoredFile> >& resolved);
+
+    /* Visit the files held, for the garbage collector. Requires the GIL. */
+    int Visit(visitproc visit, void* arg);
+
+    bool Holds(const std::string& name) override;
+    std::unique_ptr<par2::StorageFile> Open(const std::string& name, std::string& reason) override;
+    std::unique_ptr<par2::StorageFile> Create(const std::string& name, par2::u64 size, std::string& reason) override;
+
+private:
+    Par2RepairerObject* owner;
+    std::mutex lock;
+    std::map<std::string, std::shared_ptr<StoredFile> > files;
+};
+
 typedef struct Par2RepairerObject {
     PyObject_HEAD
     par2::Par2Verifier* verifier;
@@ -120,6 +176,10 @@ typedef struct Par2RepairerObject {
     unsigned long long skip_leaway;
 
     bool skip_repaired_verification;
+
+    /* The storage callable, or NULL, and the verifier's storage over it */
+    PyObject* storage_callable;
+    SabStorage* storage;
 
     /* The set as of the last par2 file read, NULL before one has been. Guarded by
        the GIL. */
@@ -296,6 +356,155 @@ void SabObserver::OnWarning(const par2::Par2Warning& warning) {
 
 /* ------------------------------------------------------------------------- */
 
+/* The positional file behind object, with a reference to it, or NULL with a Python
+   exception set. Requires the GIL. */
+static std::shared_ptr<StoredFile> take_positional_file(PyObject* object) {
+    PyObject* capsule = PyObject_CallMethod(object, "__positional_file__", NULL);
+    if (capsule == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError))
+            PyErr_Format(PyExc_TypeError, "storage must give a positional file or None, not %.200s",
+                         Py_TYPE(object)->tp_name);
+        return NULL;
+    }
+    if (!PyCapsule_IsValid(capsule, POSITIONAL_FILE_CAPSULE)) {
+        Py_DECREF(capsule);
+        PyErr_SetString(PyExc_TypeError, "__positional_file__ did not return a " POSITIONAL_FILE_CAPSULE " capsule");
+        return NULL;
+    }
+    positional_file_v1 table = *(const positional_file_v1*)PyCapsule_GetPointer(capsule, POSITIONAL_FILE_CAPSULE);
+    Py_DECREF(capsule);
+    if (table.version != POSITIONAL_FILE_VERSION) {
+        PyErr_Format(PyExc_TypeError, "positional file table has unknown version %u", (unsigned)table.version);
+        return NULL;
+    }
+    if (table.struct_size < sizeof(positional_file_v1) || !table.size || !table.read_at || !table.write_at) {
+        PyErr_SetString(PyExc_TypeError, "positional file table is incomplete");
+        return NULL;
+    }
+    table.struct_size = (uint32_t)sizeof(positional_file_v1);
+
+    Py_INCREF(object);
+    return std::make_shared<StoredFile>(object, table);
+}
+
+/* What a failed table call says, as par2 takes a reason */
+static std::string positional_reason(const positional_file_error& error) {
+    std::string message(error.message, strnlen(error.message, sizeof(error.message)));
+    switch (error.kind) {
+        case POSITIONAL_FILE_OS:
+            return message.empty() ? std::system_category().message(error.code) : message;
+        case POSITIONAL_FILE_CLOSED:
+            return "the file is closed";
+        default:
+            return message.empty() ? "the positional file failed without an error" : message;
+    }
+}
+
+/* A file for par2 over stored, or NULL with reason set */
+static std::unique_ptr<par2::StorageFile> open_stored(const std::shared_ptr<StoredFile>& stored,
+                                                      std::string& reason) {
+    uint64_t size = 0;
+    positional_file_error error;
+    std::memset(&error, 0, sizeof(error));
+    const int result = stored->table.size(stored->table.self, &size, &error);
+    if (result != 0) {
+        reason = positional_reason(error);
+        return NULL;
+    }
+    return std::unique_ptr<par2::StorageFile>(new SabStorageFile(stored, (par2::u64)size));
+}
+
+bool SabStorageFile::Read(par2::u64 offset, void* buffer, size_t length, std::string& reason) {
+    positional_file_error error;
+    std::memset(&error, 0, sizeof(error));
+    const int result = file->table.read_at(file->table.self, (uint64_t)offset, buffer, length, &error);
+    if (result != 0)
+        reason = positional_reason(error);
+    return result == 0;
+}
+
+bool SabStorageFile::Write(par2::u64 offset, const void* buffer, size_t length, std::string& reason) {
+    positional_file_error error;
+    std::memset(&error, 0, sizeof(error));
+    const int result = file->table.write_at(file->table.self, (uint64_t)offset, buffer, length, &error);
+    if (result != 0)
+        reason = positional_reason(error);
+    return result == 0;
+}
+
+void SabStorage::Replace(std::map<std::string, std::shared_ptr<StoredFile> >& resolved) {
+    std::lock_guard<std::mutex> guard(lock);
+    files.swap(resolved);
+}
+
+int SabStorage::Visit(visitproc visit, void* arg) {
+    std::lock_guard<std::mutex> guard(lock);
+    for (std::map<std::string, std::shared_ptr<StoredFile> >::const_iterator it = files.begin(); it != files.end();
+         ++it)
+        Py_VISIT(it->second->object);
+    return 0;
+}
+
+bool SabStorage::Holds(const std::string& name) {
+    std::lock_guard<std::mutex> guard(lock);
+    return files.find(name) != files.end();
+}
+
+std::unique_ptr<par2::StorageFile> SabStorage::Open(const std::string& name, std::string& reason) {
+    std::shared_ptr<StoredFile> stored;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        std::map<std::string, std::shared_ptr<StoredFile> >::const_iterator it = files.find(name);
+        if (it == files.end())
+            return NULL;
+        stored = it->second;
+    }
+    return open_stored(stored, reason);
+}
+
+/* Asks the storage callable for name again */
+std::unique_ptr<par2::StorageFile> SabStorage::Create(const std::string& name, par2::u64 size,
+                                                      std::string& reason) {
+    std::shared_ptr<StoredFile> stored;
+
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    PyObject* callable = owner ? owner->storage_callable : NULL;
+    Py_XINCREF(callable);
+    PyObject* object = callable ? PyObject_CallFunction(callable, "N", name_to_python(name)) : NULL;
+    if (object == NULL) {
+        reason = "storage could not be asked for " + name;
+        if (PyErr_Occurred())
+            PyErr_WriteUnraisable(callable);
+    } else if (object == Py_None) {
+        reason = "storage gave no file for " + name;
+    } else {
+        stored = take_positional_file(object);
+        if (!stored) {
+            reason = "storage gave no positional file for " + name;
+            PyErr_WriteUnraisable(callable);
+        }
+    }
+    Py_XDECREF(object);
+    Py_XDECREF(callable);
+    PyGILState_Release(gstate);
+
+    if (!stored)
+        return NULL;
+    std::shared_ptr<StoredFile> previous = stored;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        files[name].swap(previous);
+    }
+    std::unique_ptr<par2::StorageFile> file = open_stored(stored, reason);
+    if (file && file->Size() != size) {
+        reason = "storage gave " + name + " at a size other than the set records";
+        file.reset();
+    }
+    return file;
+}
+
+/* ------------------------------------------------------------------------- */
+
 /*
  * Run a libpar2 call with the GIL released, turning a C++ exception into Par2Error.
  * Returns false with a Python exception set.
@@ -359,6 +568,8 @@ static PyObject* Par2Repairer_new(PyTypeObject* type, PyObject* args, PyObject* 
     self->skip_data = false;
     self->skip_leaway = 0;
     self->skip_repaired_verification = true;
+    self->storage_callable = NULL;
+    self->storage = NULL;
     self->setinfo = NULL;
     self->in_place_files = NULL;
     self->loaded = false;
@@ -372,6 +583,12 @@ static PyObject* Par2Repairer_new(PyTypeObject* type, PyObject* args, PyObject* 
 
 static int Par2Repairer_traverse(Par2RepairerObject* self, visitproc visit, void* arg) {
     Py_VISIT(self->in_place_files);
+    Py_VISIT(self->storage_callable);
+    if (self->storage) {
+        int visited = self->storage->Visit(visit, arg);
+        if (visited)
+            return visited;
+    }
     Py_VISIT(self->progress_callback);
     Py_VISIT(self->file_done_callback);
     Py_VISIT(self->error_callback);
@@ -381,6 +598,11 @@ static int Par2Repairer_traverse(Par2RepairerObject* self, visitproc visit, void
 
 static int Par2Repairer_clear(Par2RepairerObject* self) {
     Py_CLEAR(self->in_place_files);
+    if (self->storage) {
+        std::map<std::string, std::shared_ptr<StoredFile> > none;
+        self->storage->Replace(none);
+    }
+    Py_CLEAR(self->storage_callable);
     Py_CLEAR(self->progress_callback);
     Py_CLEAR(self->file_done_callback);
     Py_CLEAR(self->error_callback);
@@ -397,6 +619,7 @@ static void Par2Repairer_dealloc(Par2RepairerObject* self) {
     delete self->extrafiles;
     delete self->setinfo;
     Py_XDECREF(self->in_place_files);
+    Py_XDECREF(self->storage_callable);
     Py_XDECREF(self->progress_callback);
     Py_XDECREF(self->file_done_callback);
     Py_XDECREF(self->error_callback);
@@ -408,7 +631,7 @@ static int Par2Repairer_init(Par2RepairerObject* self, PyObject* args, PyObject*
     static const char* kwlist[] = {"parfile",     "extrafiles",  "basepath",
                                    "memory_limit", "threads",     "file_threads",
                                    "skip_data",    "skip_leaway",
-                                   "skip_repaired_verification", "in_place_repair", NULL};
+                                   "skip_repaired_verification", "in_place_repair", "storage", NULL};
 
     std::string parfile;
     PyObject* extrafiles = NULL;
@@ -420,13 +643,18 @@ static int Par2Repairer_init(Par2RepairerObject* self, PyObject* args, PyObject*
     unsigned long long skip_leaway = 0;
     int skip_repaired_verification = 1;
     int in_place_repair = 1;
+    PyObject* storage = Py_None;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O&|OO&KIIpKpp", (char**)kwlist,
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O&|OO&KIIpKppO", (char**)kwlist,
                                      name_converter, &parfile, &extrafiles, name_converter,
                                      &basepath, &memory_limit, &threads,
                                      &file_threads, &skip_data, &skip_leaway,
-                                     &skip_repaired_verification, &in_place_repair))
+                                     &skip_repaired_verification, &in_place_repair, &storage))
         return -1;
+    if (storage != Py_None && !PyCallable_Check(storage)) {
+        PyErr_SetString(PyExc_TypeError, "storage must be callable or None");
+        return -1;
+    }
 
     std::vector<std::string> extras;
     if (extrafiles && extrafiles != Py_None) {
@@ -455,7 +683,9 @@ static int Par2Repairer_init(Par2RepairerObject* self, PyObject* args, PyObject*
     self->parfile = NULL;
     self->extrafiles = NULL;
     self->setinfo = NULL;
+    self->storage = NULL;
     Py_CLEAR(self->in_place_files);
+    Py_CLEAR(self->storage_callable);
 
     self->parfile = new std::string(parfile);
     self->extrafiles = new std::vector<std::string>(extras);
@@ -471,7 +701,16 @@ static int Par2Repairer_init(Par2RepairerObject* self, PyObject* args, PyObject*
 
     /* An empty basepath is taken from the first par2 file added, and a memory
        limit of zero lets par2 size itself from physical memory. */
-    self->verifier = new par2::Par2Verifier(basepath, ParParBackends());
+    par2::Backends backends = ParParBackends();
+    if (storage != Py_None) {
+        Py_INCREF(storage);
+        self->storage_callable = storage;
+        std::shared_ptr<SabStorage> sabstorage = std::make_shared<SabStorage>();
+        sabstorage->SetOwner(self);
+        self->storage = sabstorage.get();
+        backends.storage = sabstorage;
+    }
+    self->verifier = new par2::Par2Verifier(basepath, backends);
     self->verifier->SetMemoryLimit((size_t)memory_limit);
     self->verifier->SetThreadCounts(threads, file_threads);
     self->verifier->SetDataSkipping(self->skip_data, (par2::u64)self->skip_leaway);
@@ -493,6 +732,43 @@ static void refresh_set_info(Par2RepairerObject* self) {
         self->setinfo = new par2::Par2SetInfo(info);
     else
         *self->setinfo = info;
+}
+
+/*
+ * Ask the storage callable for every data file the set records, and hold what it
+ * gives in place of what it gave before. False with a Python exception set.
+ */
+static bool resolve_storage(Par2RepairerObject* self) {
+    if (self->storage == NULL)
+        return true;
+
+    std::vector<par2::Par2FileInfo> files;
+    par2::Par2Verifier* verifier = self->verifier;
+    if (!without_gil([&] { return verifier->GetFileInfo(&files); }))
+        files.clear();
+
+    PyObject* callable = self->storage_callable;
+    Py_INCREF(callable);
+    std::map<std::string, std::shared_ptr<StoredFile> > resolved;
+    bool ok = true;
+    for (size_t i = 0; ok && i < files.size(); i++) {
+        PyObject* object = PyObject_CallFunction(callable, "N", name_to_python(files[i].filename));
+        if (object == NULL) {
+            ok = false;
+        } else if (object != Py_None) {
+            std::shared_ptr<StoredFile> stored = take_positional_file(object);
+            if (stored)
+                resolved[files[i].filename] = stored;
+            else
+                ok = false;
+        }
+        Py_XDECREF(object);
+    }
+    Py_DECREF(callable);
+
+    if (ok)
+        self->storage->Replace(resolved);
+    return ok;
 }
 
 static bool ready(Par2RepairerObject* self) {
@@ -545,6 +821,8 @@ static bool verify_finished(par2::Result result) {
 /* Scan the source files, leaving the outcome in self. False with a Python exception
    set. */
 static bool do_verify(Par2RepairerObject* self, par2::Result* result) {
+    if (!resolve_storage(self))
+        return false;
     par2::Par2Verifier* verifier = self->verifier;
     const std::vector<std::string>& extras = *self->extrafiles;
     if (!run_step([&] { return verifier->Verify(extras); }, result))
@@ -580,6 +858,8 @@ static PyObject* Par2Repairer_verify_file(Par2RepairerObject* self, PyObject* ar
 
     std::string path;
     if (!name_from_python(arg, &path))
+        return NULL;
+    if (!resolve_storage(self))
         return NULL;
 
     par2::Result result;
@@ -639,6 +919,8 @@ static PyObject* Par2Repairer_repair(Par2RepairerObject* self, PyObject* Py_UNUS
             return NULL;
         if (verified == par2::eCancelled || verified == par2::eRepairNotPossible)
             return enum_value(Par2ResultType, (int)verified);
+    } else if (!resolve_storage(self)) {
+        return NULL;
     }
 
     /* par2's pass over the files it rebuilt is skipped when
@@ -1266,7 +1548,7 @@ int par2_init(PyObject* m) {
 
     /* Mirrors libpar2.h's ErrorCode enum, which refines a failing Par2Result. */
     if (!add_int_enum(m, "Par2ErrorCode", Py_BuildValue(
-        "{s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i}",
+        "{s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i}",
         "NONE", (int)par2::ecNone,
         "NOT_VERIFIED", (int)par2::ecNotVerified,
         "INVALID_SETTING", (int)par2::ecInvalidSetting,
@@ -1283,7 +1565,9 @@ int par2_init(PyObject* m) {
         "OUT_OF_MEMORY", (int)par2::ecOutOfMemory,
         "PROCESSOR_FAILED", (int)par2::ecProcessorFailed,
         "INTERNAL_ERROR", (int)par2::ecInternalError,
-        "RECOVERY_UNSOLVABLE", (int)par2::ecRecoveryUnsolvable), &Par2ErrorCodeType))
+        "RECOVERY_UNSOLVABLE", (int)par2::ecRecoveryUnsolvable,
+        "STORAGE_UNSUPPORTED", (int)par2::ecStorageUnsupported,
+        "NOT_REPAIRABLE_IN_PLACE", (int)par2::ecNotRepairableInPlace), &Par2ErrorCodeType))
         return 0;
 
     /* Mirrors libpar2.h's WarningCode enum. */
