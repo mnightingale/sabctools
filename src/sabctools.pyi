@@ -1,7 +1,7 @@
 from enum import IntEnum
 from os import PathLike
 from types import TracebackType
-from typing import Optional, IO, Iterator, Sequence, TypedDict, Callable, Mapping, type_check_only
+from typing import Optional, IO, Iterator, Protocol, Sequence, TypedDict, Callable, Mapping, type_check_only
 import socket
 from ssl import SSLSocket
 from _typeshed import ReadableBuffer, WriteableBuffer
@@ -557,6 +557,43 @@ class Decoder:
         streaming decode of multiple NNTP responses.
         """
 
+@type_check_only
+class PositionalIO(Protocol):
+    """Anything that can stand where a file does for sabctools' GIL-free I/O.
+
+    __rars_positional_io__() returns a PyCapsule named "rars_positional_io" holding this
+    C table, declared in positional_io.h:
+
+        typedef struct {
+            int32_t kind;          /* RARS_POSITIONAL_IO_OK 0, _OS 1, _CLOSED 2, _OTHER 3 or _HELD 4 */
+            int32_t code;          /* For _OS, and optionally _HELD: errno on POSIX, the Win32 error code on Windows */
+            char    message[256];  /* For _OTHER, and optionally _OS and _HELD: UTF-8, NUL-terminated */
+        } rars_positional_io_error;
+
+        typedef struct {
+            uint32_t version;      /* 1 */
+            uint32_t struct_size;  /* sizeof the table as the implementer built it */
+            void    *self;         /* Passed back to every call; valid while the Python object lives */
+            int (*size)(void *self, uint64_t *out, rars_positional_io_error *error);
+            int (*read_at)(void *self, uint64_t offset, void *buffer, size_t length, rars_positional_io_error *error);
+            int (*write_at)(void *self, uint64_t offset, const void *buffer, size_t length, rars_positional_io_error *error);
+        } rars_positional_io;
+
+    Each function returns 0, or -1 with *error filled unless it is NULL. _HELD means that
+    all of a write_at landed, but not bytes held from an earlier one, which are tried again
+    by a later call. Each may be called with the GIL released, from any thread, several at
+    once, and none touches the Python API. read_at and write_at transfer the whole buffer or
+    fail; a range the file holds nothing for reads as zeros, and reads lie within size. Once
+    write_at returns, a read_at of that range returns those bytes. A consumer holds a strong
+    reference to the object while it calls the table, and self and the function pointers stay
+    valid while the object lives; after the object is closed, calls fail with _CLOSED.
+    Rename, close and resize are not in the table and stay Python methods of the object.
+    Fields may be appended within version 1: a consumer reads one only when struct_size
+    covers it, and refuses an unknown capsule name or version.
+    """
+
+    def __rars_positional_io__(self) -> object: ...
+
 class FileWriter:
     """A file opened for positional writes.
 
@@ -604,6 +641,9 @@ class FileWriter:
 
     def close(self) -> None:
         """Close the file. Idempotent, and waits for any writes still in flight."""
+
+    def __rars_positional_io__(self) -> object:
+        """The rars_positional_io capsule over this file's own handle; see PositionalIO."""
 
     def __enter__(self) -> FileWriter: ...
     def __exit__(

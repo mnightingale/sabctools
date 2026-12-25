@@ -30,8 +30,11 @@
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <string>
 #include <utility>
 #include <vector>
+
+#include "positional_io.h"
 
 #if defined(_WIN32) || defined(__CYGWIN__)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -51,11 +54,13 @@ typedef int FileHandle;
 #define SABCTOOLS_INVALID_HANDLE (-1)
 #endif
 
-/* Why a call on a file failed: it was closed, or the errno or Windows error code. False for no failure. */
+/* Why a call on a file failed: it was closed, the errno or Windows error code, or else a message.
+   False for no failure. */
 struct FileFailure {
     bool closed = false;
     unsigned long code = 0;
-    explicit operator bool() const { return closed || code; }
+    std::string message;
+    explicit operator bool() const { return closed || code || !message.empty(); }
 };
 
 /*
@@ -98,6 +103,8 @@ typedef struct {
     bool failure_unreported;
     // Guarded by the write-behind pool lock: the [begin, end) of every queued or running write-behind write
     std::vector<std::pair<long long, long long>> queued;
+    // Handed out by __rars_positional_io__, with self pointing back at this writer
+    rars_positional_io table;
 } FileWriter;
 
 bool filewriter_init(PyObject *);
