@@ -10,7 +10,7 @@ import sabctools
 
 CAPSULE_NAME = b"rars_positional_io"
 
-OK, OS, CLOSED, OTHER = 0, 1, 2, 3
+OK, OS, CLOSED, OTHER, HELD = 0, 1, 2, 3, 4
 
 
 class Error(ctypes.Structure):
