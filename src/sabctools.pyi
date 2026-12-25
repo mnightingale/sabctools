@@ -115,6 +115,10 @@ class Par2ErrorCode(IntEnum):
     PROCESSOR_FAILED = 14
     INTERNAL_ERROR = 15
     RECOVERY_UNSOLVABLE = 16
+    STORAGE_UNSUPPORTED = 17
+    """An option cannot be used with a stored file; the message says which"""
+    NOT_REPAIRABLE_IN_PLACE = 18
+    """A stored file cannot be repaired in place; the message says why"""
 
 class Par2WarningCode(IntEnum):
     """Something worth knowing which did not stop the work."""
@@ -184,6 +188,7 @@ class Par2Repairer:
         skip_leaway: int = 0,
         skip_repaired_verification: bool = True,
         in_place_repair: bool = True,
+        storage: Optional[Callable[[str], Optional[PositionalIO]]] = None,
     ) -> None:
         """Verify and repair a par2 set in-process.
 
@@ -203,6 +208,18 @@ class Par2Repairer:
         than writing a new copy, and makes no backup of it. A file which cannot be repaired
         that way is written as a new copy, with NOT_REPAIRED_IN_PLACE saying why, as is
         every file while `skip_data` is on.
+
+        `storage` maps a name the set records, as Par2File gives it, to the positional I/O
+        object holding that data file, or None for one on disk under `basepath`. It is
+        called with the GIL held once per data file at the start of each verify(),
+        verify_file() and repair(), and an exception from it propagates from that call;
+        the files it gives are held until the next of those calls or until the repairer
+        is collected. A stored file must have the size the set records even before
+        anything is written to it, with blocks never received passed as missing through
+        set_known_blocks(). Stored files are always repaired in place, never backed up or
+        renamed, and are listed in in_place_files by the name the set records. One which
+        cannot be repaired in place fails the repair with NOT_REPAIRABLE_IN_PLACE, and
+        `skip_data` with a stored file fails with STORAGE_UNSUPPORTED.
         """
 
     def load(self, volumes: bool = True) -> Par2Result:
