@@ -78,6 +78,7 @@ class TestOpen:
             writer.close()
 
 
+@pytest.mark.usefixtures("writer_kind")
 class TestWrite:
     def test_writes_at_an_absolute_offset(self, target):
         with sabctools.FileWriter(target) as writer:
@@ -166,6 +167,7 @@ class TestPreallocate:
                 writer.preallocate("big")
 
 
+@pytest.mark.usefixtures("writer_kind")
 class TestClose:
     def test_close_is_idempotent(self, target):
         writer = sabctools.FileWriter(target)
@@ -244,6 +246,7 @@ class TestConcurrency:
         for index in range(threads_count):
             assert contents[index * chunk : (index + 1) * chunk] == payloads[index]
 
+    @pytest.mark.usefixtures("writer_kind")
     def test_close_waits_for_writes_in_flight(self, target):
         """close() takes the lock exclusively, so a write already inside the C call
         finishes rather than having the descriptor pulled out from under it.
@@ -284,6 +287,7 @@ class TestConcurrency:
         assert writes, "no writes were actually issued"
         assert writer.closed is True
 
+    @pytest.mark.usefixtures("writer_kind")
     def test_closing_twice_from_threads_is_safe(self, target):
         writer = sabctools.FileWriter(target)
         threads = [threading.Thread(target=writer.close) for _ in range(8)]

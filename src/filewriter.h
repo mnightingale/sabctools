@@ -85,8 +85,13 @@ typedef struct {
 
     FileHandle handle;
     PyObject *path;
-    // Guards handle against close(), not the writes against each other
+    // The positional I/O object this writer writes through instead of a handle, and its table
+    PyObject *target;
+    rars_positional_io target_table;
+    // Guards handle and target against close(), not the writes against each other
     std::shared_mutex lock;
+    // Guards the target and path pointers while a reference is taken with the GIL held
+    std::mutex ref_lock;
     PyObject *weakreflist;
     // Write-behind writes queued or in progress for this file
     std::atomic<long> pending;
@@ -114,7 +119,8 @@ extern PyObject *SparseUnsupported;
 extern PyTypeObject *FileWriterType;
 
 /*
- * Write a whole buffer at an absolute offset, without touching the Python API.
+ * Write a whole buffer at an absolute offset, to the handle or through the target,
+ * without touching the Python API.
  *
  * Safe to call with the GIL released, which is the point: the decoder writes from
  * inside its own GIL-free section. The caller raises a failure once the GIL is back.
